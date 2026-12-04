@@ -1,0 +1,225 @@
+name: DBBL Gateway CI & Deploy
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  TZ: Asia/Dhaka
+
+jobs:
+  laravel-tests:
+    name: Laravel & DBBL Alerts Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: mbstring, xml, sqlite3, pdo_sqlite
+          coverage: none
+
+      - name: Install Composer dependencies
+        run: composer install --no-interaction --prefer-dist
+
+      - name: Run PHPUnit feature tests
+        run: php artisan test --filter=DbblAlertsCommandTest
+
+  node-reconciliation-tests:
+    name: Node Reconciliation & Gateway Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies and run tests
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm test
+
+  docker-validation:
+    name: Docker Compose & Config Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Compose config
+        run: docker compose config --quiet
+
+  rollback-dry-run-tests:
+    name: Deployment Rollback Dry-Run Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure deployment and dry-run scripts are executable
+        run: |
+          chmod +x \
+            scripts/deploy-dbbl.sh \
+            scripts/dry-run-rollback-test.sh \
+            scripts/dry-run-inspect-rollback-test.sh \
+            scripts/dry-run-backup-rollback-test.sh \
+            scripts/dry-run-snapshot-retention-test.sh
+
+      - name: Run smoke-failure rollback dry-run test
+        run: ./scripts/dry-run-rollback-test.sh
+
+      - name: Run stack-inspection failure rollback dry-run test
+        run: ./scripts/dry-run-inspect-rollback-test.sh
+
+      - name: Run SQLite backup integrity failure rollback dry-run test
+        run: ./scripts/dry-run-backup-rollback-test.sh
+
+      - name: Run pre-deploy SQLite snapshot retention dry-run test
+        run: ./scripts/dry-run-snapshot-retention-test.sh
+
+  deploy-and-smoke-test:
+    name: Deploy to VPS & Run Smoke Test
+    needs:
+      - laravel-tests
+      - node-reconciliation-tests
+      - docker-validation
+      - rollback-dry-run-tests
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: dbbl-gateway-deploy-${{ github.ref }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Deploy DBBL gateway over SSH
+        id: ssh_deploy
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          script_stop: true
+          envs: >
+            DBBL_COMPOSE_DIR,
+            DBBL_DIAG_DIR,
+            SMOKE_BASE_URL,
+            SMOKE_CHANNEL,
+            SMOKE_AMOUNT_BDT,
+            DBBL_ALERT_WEBHOOK_URL,
+            DBBL_MERCHANT_ID,
+            DBBL_WEBHOOK_SECRET,
+            DBBL_S3_BUCKET,
+            DBBL_S3_PREFIX,
+            DBBL_S3_REGION,
+            DBBL_S3_ENDPOINT,
+            AWS_ACCESS_KEY_ID,
+            AWS_SECRET_ACCESS_KEY
+          script: |
+            set -euo pipefail
+            export TZ="Asia/Dhaka"
+
+            TARGET_DIR="${DBBL_COMPOSE_DIR:-/opt/dbbl-gateway}"
+            DIAG_DIR="${DBBL_DIAG_DIR:-/tmp/dbbl-deploy-diag}"
+            mkdir -p "$DIAG_DIR"
+            cd "$TARGET_DIR"
+
+            git fetch --all --prune
+            git checkout main
+            git pull --ff-only origin main
+
+            if [ -f .env ]; then
+              upsert_env() {
+                local key="$1"
+                local val="$2"
+                [ -z "$val" ] && return 0
+                if grep -qE "^${key}=" .env; then
+                  sed -i "s|^${key}=.*|${key}=${val}|" .env
+                else
+                  printf '%s=%s\n' "$key" "$val" >> .env
+                fi
+              }
+
+              upsert_env "DBBL_MERCHANT_ID" "${DBBL_MERCHANT_ID:-}"
+              upsert_env "DBBL_WEBHOOK_SECRET" "${DBBL_WEBHOOK_SECRET:-}"
+              upsert_env "DBBL_S3_BUCKET" "${DBBL_S3_BUCKET:-}"
+              upsert_env "DBBL_S3_PREFIX" "${DBBL_S3_PREFIX:-}"
+              upsert_env "DBBL_S3_REGION" "${DBBL_S3_REGION:-}"
+              upsert_env "DBBL_S3_ENDPOINT" "${DBBL_S3_ENDPOINT:-}"
+              upsert_env "AWS_ACCESS_KEY_ID" "${AWS_ACCESS_KEY_ID:-}"
+              upsert_env "AWS_SECRET_ACCESS_KEY" "${AWS_SECRET_ACCESS_KEY:-}"
+            fi
+
+            chmod +x ./scripts/deploy-dbbl.sh ./scripts/smoke-test-dbbl.js ./scripts/inspect-dbbl-stack.sh
+            DBBL_COMPOSE_DIR="$TARGET_DIR" \
+            DBBL_DIAG_DIR="$DIAG_DIR" \
+            SMOKE_BASE_URL="${SMOKE_BASE_URL:-http://127.0.0.1:3000}" \
+            SMOKE_CHANNEL="${SMOKE_CHANNEL:-ROCKET}" \
+            SMOKE_AMOUNT_BDT="${SMOKE_AMOUNT_BDT:-100}" \
+            DBBL_ALERT_WEBHOOK_URL="${DBBL_ALERT_WEBHOOK_URL:-}" \
+            ./scripts/deploy-dbbl.sh
+        env:
+          DBBL_COMPOSE_DIR: ${{ secrets.VPS_DEPLOY_DIR }}
+          DBBL_DIAG_DIR: /tmp/dbbl-deploy-diag
+          SMOKE_BASE_URL: ${{ secrets.SMOKE_BASE_URL }}
+          SMOKE_CHANNEL: ${{ secrets.SMOKE_CHANNEL }}
+          SMOKE_AMOUNT_BDT: ${{ secrets.SMOKE_AMOUNT_BDT }}
+          DBBL_ALERT_WEBHOOK_URL: ${{ secrets.DBBL_ALERT_WEBHOOK_URL }}
+          DBBL_MERCHANT_ID: ${{ secrets.DBBL_MERCHANT_ID }}
+          DBBL_WEBHOOK_SECRET: ${{ secrets.DBBL_WEBHOOK_SECRET }}
+          DBBL_S3_BUCKET: ${{ secrets.DBBL_S3_BUCKET }}
+          DBBL_S3_PREFIX: ${{ secrets.DBBL_S3_PREFIX }}
+          DBBL_S3_REGION: ${{ secrets.DBBL_S3_REGION }}
+          DBBL_S3_ENDPOINT: ${{ secrets.DBBL_S3_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+      - name: Collect failure logs from VPS
+        if: failure()
+        run: |
+          set -euo pipefail
+          mkdir -p ./deploy-failure-logs
+          printf '%s\n' "${{ secrets.VPS_SSH_KEY }}" > /tmp/vps_deploy_key
+          chmod 600 /tmp/vps_deploy_key
+          trap 'rm -f /tmp/vps_deploy_key' EXIT
+
+          ssh -i /tmp/vps_deploy_key \
+            -p "${{ secrets.VPS_PORT || 22 }}" \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}" \
+            'cd "${DBBL_COMPOSE_DIR:-/opt/dbbl-gateway}" && mkdir -p /tmp/dbbl-deploy-diag && { docker compose ps > /tmp/dbbl-deploy-diag/docker-compose.log 2>&1 || true; } && { docker compose logs --tail=200 dbbl-gateway > /tmp/dbbl-deploy-diag/dbbl-gateway.log 2>&1 || true; } && { docker compose logs --tail=200 nginx > /tmp/dbbl-deploy-diag/nginx.log 2>&1 || true; }' || true
+
+          scp -i /tmp/vps_deploy_key \
+            -P "${{ secrets.VPS_PORT || 22 }}" \
+            -o StrictHostKeyChecking=no \
+            -o UserKnownHostsFile=/dev/null \
+            -r "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}:/tmp/dbbl-deploy-diag/*" \
+            ./deploy-failure-logs/ 2>/dev/null || echo "No diagnostic files retrieved from VPS."
+
+      - name: Upload container and smoke test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dbbl-deploy-failure-logs-${{ github.run_id }}
+          path: deploy-failure-logs/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Alert on deployment or smoke test failure
+        if: failure() && env.DBBL_ALERT_WEBHOOK_URL != ''
+        env:
+          DBBL_ALERT_WEBHOOK_URL: ${{ secrets.DBBL_ALERT_WEBHOOK_URL }}
+        run: |
+          curl -fsS -X POST -H "Content-Type: application/json" \
+            -d "{\"text\":\"GitHub Actions deploy failed for ${GITHUB_REPOSITORY} (${GITHUB_SHA::7}) on ${GITHUB_REF_NAME}. Logs artifact: dbbl-deploy-failure-logs-${GITHUB_RUN_ID} in run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}.\"}" \
+            "$DBBL_ALERT_WEBHOOK_URL" >/dev/null 2>&1 || true
